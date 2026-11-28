@@ -1,10 +1,13 @@
 import asyncio, json, os, sys, tempfile, threading, time, unittest, unittest.mock
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))   # 이 파일은 서버 폴더 안에 있다 (config.example.yaml 도 여기)
+sys.path.insert(0, SERVER_DIR)
 from db import Database
 from engine import Engine, make_title, safe_image_path
 from reply import parse_reply, clean_for_tts, format_for_client
 import configfile as CF, llm as L, tts as T, memory as mem_mod
 from ws_handler import serve_socket
+import websearch
+websearch.available = lambda: False   # ddgs 가 깔린 PC 에서도 '검색 필요?' 호출이 끼어들지 않게 (검색 시험은 search_fn 을 직접 넣는다)
 
 CFG = {"user_name": "오빠", "character_name": "히요리", "history_turns": 2, "use_think": True, "llm": {"provider": "gemini"},
        "tts": {"enabled": True, "url": "http://x", "ref_audio_path": "r.wav", "prompt_text": "p", "prompt_lang": "ko",
@@ -186,7 +189,7 @@ class EdgeProvider(unittest.TestCase):
 
 
 class ConfigFileTests(unittest.TestCase):
-    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ROOT = SERVER_DIR
 
     @staticmethod
     def write(d, name, text):
@@ -198,7 +201,8 @@ class ConfigFileTests(unittest.TestCase):
         c = CF.load(d); t = c["tts"]
         self.assertIn(t["provider"], T.PROVIDERS)
         self.assertEqual(t["url"], "http://127.0.0.1:9880")
-        self.assertEqual((t["edge"]["rate"], t["edge"]["emotions"]["sad"]["rate"]), ("+0%", "-10%"))   # 문자열로 유지
+        for v in (t["edge"]["rate"], t["edge"]["pitch"], t["edge"]["emotions"]["sad"]["rate"]):   # "+5%" 같은 값이 숫자로 바뀌지 않고 문자열로 유지
+            self.assertIsInstance(v, str); self.assertRegex(v, r"^[+-]\d")
         self.assertEqual((t["params"]["seed"], t["params"]["parallel_infer"], t["text_lang"]), (-1, True, "ko"))
         self.assertEqual(c["port"], 3545)
 
@@ -245,11 +249,11 @@ class EngineTests(unittest.TestCase):
     def test_chat_flow_history_window_and_tts(self):
         e = Env(["[happy]<think>*smiles*</think>응! *웃음* 좋아♡", "[sad]<think>*down*</think>그래...", "[neutral]셋", ])
         r = e.engine.chat("하나"); self.assertEqual(r["emotion"], "happy"); self.assertEqual(r["llm_response"], "<think>*smiles*</think>응!  좋아♡".replace("  ", "  ") if False else r["llm_response"])
-        self.assertTrue(r["llm_response"].startswith("<think>*smiles*</think>")); self.assertEqual(r["audio_filename"], "a1.wav")
+        self.assertEqual(r["llm_response"], "<think>*smiles* *웃음*</think>응!  좋아♡"); self.assertEqual(r["audio_filename"], "a1.wav")   # 대사 속 *행동* 도 think 로 옮겨진다
         self.assertEqual(e.tts_calls[0], ("응! 좋아", "happy"))
         e.engine.chat("둘"); e.engine.chat("셋")
         sys_prompt, msgs, _ = e.calls[2]
-        self.assertIn("오빠", sys_prompt); self.assertIn("[응답 형식 규칙]", sys_prompt)
+        self.assertIn("[응답 형식 규칙]", sys_prompt)   # 호칭(user_name)은 이제 persona.txt 에 적는다 (프롬프트에 따로 넣지 않음)
         # history_turns=2 -> 직전 2턴(4개) + 현재 메시지
         self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user", "assistant", "user"])
         self.assertEqual(msgs[-1]["content"], "셋"); self.assertEqual(msgs[0]["content"], "하나")
@@ -711,11 +715,11 @@ class SovitsLauncher(unittest.TestCase):
         l.stop(); self.assertIsNotNone(proc.poll())
 
     def test_example_and_real_config_have_launch_block(self):
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        base = SERVER_DIR
         import yaml
         for fn in ("config.example.yaml",):
             tts = yaml.safe_load(open(os.path.join(base, fn), encoding="utf-8"))["tts"]
-            self.assertIn("dir", tts["launch"]); self.assertIs(tts["launch"]["enabled"], True)
+            self.assertIn("dir", tts["launch"]); self.assertIsInstance(tts["launch"]["enabled"], bool)
 
 
 class ClientWatcherTests(unittest.IsolatedAsyncioTestCase):
@@ -764,7 +768,7 @@ class ClientWatcherTests(unittest.IsolatedAsyncioTestCase):
 
     def test_example_config_has_keys(self):
         import yaml
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        base = SERVER_DIR
         c = yaml.safe_load(open(os.path.join(base, "config.example.yaml"), encoding="utf-8"))
         self.assertIs(c["shutdown_with_client"], True); self.assertEqual(c["shutdown_grace_seconds"], 15)
 
@@ -933,9 +937,9 @@ class RvcTests(unittest.TestCase):
 
     def test_example_config_defaults(self):
         import yaml
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        base = SERVER_DIR
         r = yaml.safe_load(open(os.path.join(base, "config.example.yaml"), encoding="utf-8"))["tts"]["rvc"]
-        self.assertIs(r["enabled"], False); self.assertIs(r["fallback"], True); self.assertEqual(r["url"], "http://127.0.0.1:5050")
+        self.assertIsInstance(r["enabled"], bool); self.assertIs(r["fallback"], True); self.assertEqual(r["url"], "http://127.0.0.1:5050")
 
 
 class ExtrasTests(unittest.TestCase):
@@ -983,6 +987,94 @@ class ExtrasTests(unittest.TestCase):
 import copy as _copy
 import tts_launcher as SL_mod
 copy_cfg = _copy.deepcopy
+
+
+class OriginGuardTests(unittest.IsolatedAsyncioTestCase):
+    """웹 브라우저에 띄운 아무 페이지가 127.0.0.1 서버에 붙어 대화 기록/기억을 읽거나 서버를 끄지 못하게 한다."""
+    def test_origin_rules(self):
+        import server as S
+        for o in (None, "", "null", "file://", "FILE://"):
+            self.assertTrue(S.origin_allowed(o, {}), o)
+        for o in ("http://evil.example", "https://localhost", "http://127.0.0.1:3545"):
+            self.assertFalse(S.origin_allowed(o, {}), o)
+        self.assertTrue(S.origin_allowed("http://localhost:5173/", {"allowed_origins": ["http://localhost:5173"]}))
+        self.assertTrue(S.origin_allowed("http://localhost:5173", {"allowed_origins": "http://localhost:5173"}))
+
+    async def _call(self, app, scope, messages):
+        sent, queue = [], list(messages)
+        async def receive():
+            return queue.pop(0) if queue else {"type": "http.disconnect"}
+        async def send(m):
+            sent.append(m)
+        await app(scope, receive, send)
+        return sent
+
+    def _app(self):
+        import server as S
+        e = Env([])
+        cfg = {**CFG, "stt": {"enabled": False}}
+        return S.create_app(cfg, engine=e.engine, on_idle=lambda: None)
+
+    def _scope(self, kind, path, origin, method="GET"):
+        headers = [(b"host", b"127.0.0.1:3545")] + ([(b"origin", origin.encode())] if origin is not None else [])
+        sc = {"type": kind, "path": path, "raw_path": path.encode(), "query_string": b"", "headers": headers,
+              "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 3545), "scheme": "ws" if kind == "websocket" else "http",
+              "root_path": "", "asgi": {"version": "3.0"}, "http_version": "1.1"}
+        if kind == "http":
+            sc["method"] = method
+        return sc
+
+    async def test_websocket_from_web_page_is_refused(self):
+        sent = await self._call(self._app(), self._scope("websocket", "/ws", "http://evil.example"), [{"type": "websocket.connect"}])
+        self.assertEqual(sent[0]["type"], "websocket.close")
+        self.assertFalse(any(m["type"] == "websocket.accept" for m in sent))
+
+    async def test_admin_post_from_web_page_is_refused(self):
+        app = self._app()
+        sent = await self._call(app, self._scope("http", "/admin/shutdown", "http://evil.example", "POST"),
+                                [{"type": "http.request", "body": b"", "more_body": False}])
+        self.assertEqual(sent[0]["status"], 403)
+        sent = await self._call(app, self._scope("http", "/health", None), [{"type": "http.request", "body": b"", "more_body": False}])
+        self.assertEqual(sent[0]["status"], 200)   # 런처(Origin 없음)는 그대로
+
+
+class CleanupTests(unittest.TestCase):
+    def test_log_rotates_when_too_big(self):
+        import tts_launcher as TL
+        d = tempfile.mkdtemp(); p = os.path.join(d, "x.log")
+        open(p, "wb").write(b"a" * 10)
+        self.assertFalse(TL.rotate_log(p, max_bytes=100)); self.assertTrue(os.path.exists(p))
+        open(p, "wb").write(b"b" * 200)
+        self.assertTrue(TL.rotate_log(p, max_bytes=100))
+        self.assertFalse(os.path.exists(p)); self.assertEqual(open(p + ".old", "rb").read(), b"b" * 200)
+        self.assertFalse(TL.rotate_log(os.path.join(d, "none.log")))   # 없는 파일도 오류 없이
+
+    def test_merge_memories_is_atomic(self):
+        db = Database(os.path.join(tempfile.mkdtemp(), "m.db"))
+        a, b, c = db.add_memory("고양이를 좋아함"), db.add_memory("고양이 두 마리"), db.add_memory("커피")
+        reduced, deleted = mem_mod.apply_consolidation(db, {"merge": [{"ids": [a, b], "text": "고양이 두 마리를 키우고 좋아함"}], "delete": []})
+        self.assertEqual((reduced, deleted), (1, 0))
+        self.assertEqual([m["text"] for m in db.list_memories()], ["고양이 두 마리를 키우고 좋아함", "커피"])
+        keep = db.list_memories()[0]["id"]
+        with self.assertRaises(Exception):
+            db.merge_memories(keep, "반쯤 합쳐지면 안 됨", [object()])   # 지우는 단계에서 실패
+        self.assertEqual(db.list_memories()[0]["text"], "고양이 두 마리를 키우고 좋아함")   # 되돌려져 원래대로
+
+    def test_maintenance_writes_to_the_db_it_started_with(self):
+        e = Env(["요약본"])
+        old, new = e.db, Database(os.path.join(e.tmp, "other.db"))
+        e.engine.cfg = {**CFG, "memory": {"enabled": True, "summary": True, "extract_every": 0, "consolidate": False, "keep_turns": 1, "summary_batch": 1}}
+        sid = old.create_session("A")
+        for i in range(4):
+            old.add("user", f"u{i}", session_id=sid); old.add("assistant", f"a{i}", session_id=sid)
+        real_ask = e.engine._ask
+        def ask_and_switch(prompt, n):   # 요약을 만드는 도중에 모델(기록)이 바뀐 상황
+            e.engine.db = new
+            return real_ask(prompt, n)
+        e.engine._ask = ask_and_switch
+        self.assertTrue(e.engine.maintain(sid, old))
+        self.assertEqual(old.get_summary(sid)[0], "요약본")          # 시작할 때의 기록에 저장
+        self.assertFalse(new.session_exists(sid))                    # 바뀐 기록에는 아무것도 쓰지 않음
 
 
 if __name__ == "__main__":

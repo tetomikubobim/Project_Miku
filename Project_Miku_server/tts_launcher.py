@@ -29,6 +29,20 @@ import requests
 
 import killjob
 
+LOG_MAX_BYTES = 5 * 1024 * 1024   # GPT-SoVITS/RVC 로그가 이보다 커지면 켤 때 <이름>.old 로 돌리고 새로 시작한다 (끝없이 커지지 않게)
+
+
+def rotate_log(path, max_bytes=LOG_MAX_BYTES):
+    """로그가 max_bytes 를 넘었으면 path.old 로 옮긴다 (예전 .old 는 지운다). 실패해도 그냥 이어 쓴다."""
+    try:
+        if os.path.getsize(path) > max_bytes:
+            os.replace(path, path + ".old")
+            return True
+    except OSError:
+        pass
+    return False
+
+
 DEFAULT_CONFIG_REL = "GPT_SoVITS/configs/tts_infer.yaml"
 
 
@@ -60,7 +74,7 @@ def host_port(url):
 def _python_in(directory):
     """GPT-SoVITS 통합 패키지는 runtime 폴더에 자기 파이썬이 있다. 없으면 서버가 쓰는 파이썬."""
     for rel in ("runtime/python.exe", "runtime/python", "venv/Scripts/python.exe", "venv/bin/python"):
-        p = os.path.join(directory, rel)
+        p = os.path.normpath(os.path.join(directory, rel))   # Windows 에서 / 와 \ 가 섞이지 않게
         if os.path.isfile(p):
             return p
     return sys.executable
@@ -189,6 +203,7 @@ class Launcher:
         log_path = os.path.join(self.base_dir, launch.get("log_file") or sp.default_log)
         kwargs = {"cwd": cwd, "stdin": subprocess.DEVNULL}
         try:
+            rotate_log(log_path)
             self.log = open(log_path, "ab")
             kwargs.update(stdout=self.log, stderr=subprocess.STDOUT)
             if os.name == "nt":

@@ -71,9 +71,14 @@ class Database:
             self.conn.execute("UPDATE messages SET session_id=? WHERE session_id IS NULL", (cur.lastrowid,))
 
     # ----- 세션 -----
+    def _next_updated(self, now):
+        """세션의 '마지막 사용 시각'. 시계 해상도 때문에 같은 값이 나오면 대화 목록 순서가 뒤바뀌어서, 항상 가장 큰 값보다 조금이라도 크게 한다."""
+        top = self.conn.execute("SELECT MAX(updated) FROM sessions").fetchone()[0]
+        return now if top is None or now > top else top + 1e-6
+
     def create_session(self, title=""):
-        now = time.time()
         with self.lock:
+            now = self._next_updated(time.time())
             cur = self.conn.execute("INSERT INTO sessions (title, created, updated) VALUES (?,?,?)", (title, now, now))
             self.conn.commit()
             return cur.lastrowid
@@ -133,7 +138,7 @@ class Database:
                 (now, role, content, raw, emotion, kind, session_id),
             )
             if session_id is not None:
-                self.conn.execute("UPDATE sessions SET updated=? WHERE id=?", (now, session_id))
+                self.conn.execute("UPDATE sessions SET updated=? WHERE id=?", (self._next_updated(now), session_id))
             self.conn.commit()
             return cur.lastrowid
 
@@ -341,6 +346,17 @@ class Database:
             cur = self.conn.execute("UPDATE memories SET text=?, updated=? WHERE id=?", (text, time.time(), memory_id))
             self.conn.commit()
             return cur.rowcount > 0
+
+    def merge_memories(self, keep_id, text, drop_ids):
+        """기억 여러 개를 하나로 합친다 (keep_id 에 text 를 쓰고 drop_ids 는 지운다). 한 번에 반영해서, 도중에 실패해도 반쯤 합쳐진 채로 남지 않는다."""
+        with self.lock:
+            try:
+                self.conn.execute("UPDATE memories SET text=?, updated=? WHERE id=?", (text, time.time(), keep_id))
+                self.conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in drop_ids])
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def delete_memory(self, memory_id):
         with self.lock:

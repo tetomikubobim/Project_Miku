@@ -315,13 +315,17 @@ search:
 
 ## 테스트
 
+서버 폴더에서 (서버를 돌리는 파이썬으로):
+
 ```
-python -m unittest tests.test_all tests.test_features tests.test_stt
+python -m unittest test_all
 ```
 
 ## 런처용 HTTP 경로
 
 통합 런처가 상태를 보고 서버를 다루는 데 쓰는 경로입니다 (`/admin/*` 은 이 컴퓨터에서 온 요청만 받습니다).
+
+**보안 (웹페이지 차단)**: 서버는 `127.0.0.1` 에서만 열려 있어도, 브라우저에 띄운 웹페이지가 이 주소로 WebSocket/POST 를 보낼 수는 있습니다. 그래서 요청의 `Origin` 헤더를 봅니다. 앱(Electron, `file://`)과 런처(Origin 없음)는 그대로 접속되고, 그 밖의 웹 주소에서 온 요청은 403 / 접속 거부합니다. 직접 만든 웹페이지에서 서버를 써야 하면 `config.yaml` 의 `allowed_origins: ["http://localhost:5173"]` 처럼 그 주소를 적으세요.
 
 | 경로 | 설명 |
 |---|---|

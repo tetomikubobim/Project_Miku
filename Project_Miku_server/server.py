@@ -30,6 +30,20 @@ MAX_AUDIO = 30 * 1024 * 1024
 ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost")
 LAUNCHER_ENV = "MIKU_LAUNCHER"   # 통합 런처가 서버를 켤 때 1 로 준다: 클라이언트가 끊겨도 서버를 끄지 않는다 (끄는 건 런처가 한다)
+# 브라우저에 띄운 웹페이지는 127.0.0.1 서버에도 WebSocket/POST 를 보낼 수 있다 (WebSocket 은 CORS 를 받지 않는다).
+# 그래서 Origin 헤더를 본다: 앱(Electron, file:// 페이지)은 "file://" 또는 "null", 런처/파이썬 요청은 Origin 이 없다.
+# 그 밖의 웹 주소(http/https)에서 온 요청은 config.yaml 의 allowed_origins 에 적은 것만 받는다.
+APP_ORIGINS = ("", "null", "file://")
+
+
+def origin_allowed(origin, cfg):
+    o = (origin or "").strip().rstrip("/").lower()
+    if o in APP_ORIGINS or o == "file:":
+        return True
+    extra = cfg.get("allowed_origins") or []
+    if isinstance(extra, str):
+        extra = [extra]
+    return o in {str(x).strip().rstrip("/").lower() for x in extra if x}
 
 
 def load_config():
@@ -66,6 +80,14 @@ def create_app(cfg=None, engine=None, on_idle=None, launchers=None):
     if launched and own_engine:
         print("[server] 런처에서 실행 중이에요. 클라이언트가 끊겨도 서버를 끄지 않아요 (런처에서 끄세요).")
     started, state = time.time(), {"clients": 0}
+
+    @app.middleware("http")
+    async def check_origin(request: Request, call_next):
+        origin = request.headers.get("origin")
+        if not origin_allowed(origin, cfg):
+            print(f"[server] 허용하지 않은 웹페이지의 요청을 막았어요: {origin} {request.method} {request.url.path}")
+            return JSONResponse({"ok": False, "error": "허용하지 않은 출처(Origin)예요"}, status_code=403)
+        return await call_next(request)
 
     app.mount("/audio", StaticFiles(directory=engine.audio_dir), name="audio")
 
@@ -195,7 +217,12 @@ def create_app(cfg=None, engine=None, on_idle=None, launchers=None):
 
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket):
-        host = cfg.get("public_host") or websocket.headers.get("host") or f"127.0.0.1:{cfg.get('port', 3545)}"
+        origin = websocket.headers.get("origin")
+        if not origin_allowed(origin, cfg):   # 웹페이지가 몰래 붙어서 대화 기록/기억을 읽거나 API 를 쓰지 못하게
+            print(f"[server] 허용하지 않은 웹페이지의 WebSocket 접속을 막았어요: {origin}")
+            await websocket.close(code=1008)
+            return
+        host =cfg.get("public_host") or websocket.headers.get("host") or f"127.0.0.1:{cfg.get('port', 3545)}"
         if watcher:
             watcher.connected()
         state["clients"] += 1

@@ -19,9 +19,10 @@ presets/
 *.db-shm
 chat_log/
 uploads/
-audio/*.wav
+**/audio/*.wav
 logs/
 *.log
+*.log.old
 miku.log
 lyrics-cache/
 speaker-profile*
@@ -36,7 +37,7 @@ tools/
 build/
 dist/
 rvc_models/
-voice-models/*.onnx
+**/voice-models/*.onnx
 # 런처 exe 는 저장소 대신 GitHub Releases 로 배포합니다
 MikuLauncher.exe
 _internal/
@@ -48,3 +49,7 @@ _internal/
 Thumbs.db
 .vscode/
 .idea/
+# 런처 업데이트 백업/상태 (실행하면 생김)
+Project_Miku_launcher/updates/
+*.tmp
+*.broken-*

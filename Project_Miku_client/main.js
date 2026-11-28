@@ -24,12 +24,70 @@ function readJsonFile(p) {
   return JSON.parse(text);
 }
 const DEFAULT_CONFIG_PATH = path.join(ROOT, 'config.default.json');   // 배포 때의 기본 설정 (config.json 이 없거나 깨졌을 때, 그리고 런처의 '기본값으로 초기화' 가 쓴다)
-function loadConfig() {
-  try { return readJsonFile(CONFIG_PATH); } catch { /* 없거나 깨짐: 기본값 파일로 */ }
+let lastGoodConfig = null;     // 마지막으로 제대로 읽은 설정 (런처가 파일을 바꾸는 순간 잠깐 못 읽어도 기본값으로 돌아가지 않게)
+let configNotice = null;       // 깨진 config.json 을 따로 옮겨 둔 경우 사용자에게 알릴 말 (창이 뜬 뒤 한 번)
+function defaultConfig() {
   try { return readJsonFile(DEFAULT_CONFIG_PATH); } catch { return {}; }
 }
+// config.json 이 깨져 있으면(손으로 고치다 생긴 오타 등) config.json.broken-<시각> 으로 옮겨 두고 기본값으로 시작한다.
+// 예전에는 기본값으로 읽은 뒤 다음 저장 때 원래 파일을 덮어써서 설정이 통째로 사라졌다.
+function quarantineBrokenConfig(err) {
+  const d = new Date();
+  const p2 = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+  let dest = `${CONFIG_PATH}.broken-${stamp}`;
+  for (let i = 2; fs.existsSync(dest); i++) dest = `${CONFIG_PATH}.broken-${stamp}-${i}`;   // 앞서 옮겨 둔 것을 덮지 않게
+  try {
+    fs.renameSync(CONFIG_PATH, dest);
+    configNotice = `config.json 이 깨져 있어서 ${path.basename(dest)} 로 옮겨 두고 기본 설정으로 시작했어요. (${err.message})`;
+  } catch (e) {
+    configNotice = `config.json 을 읽지 못했어요: ${err.message}`;
+  }
+  console.warn(`[config] ${configNotice}`);
+  showConfigNotice();   // 앱이 준비되기 전이면 whenReady 에서 띄운다
+}
+function showConfigNotice() {
+  if (!configNotice || !app.isReady()) return;
+  const body = configNotice;
+  configNotice = null;
+  logLine(`[config] ${body}`);
+  try { if (Notification.isSupported()) new Notification({ title: 'Project Miku 설정', body }).show(); } catch { /* ignore */ }
+}
+function loadConfig() {
+  let text;
+  try {
+    text = fs.readFileSync(CONFIG_PATH, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return lastGoodConfig = defaultConfig();
+    return lastGoodConfig || defaultConfig();   // 다른 프로그램이 잠깐 잡고 있음: 마지막 값으로
+  }
+  try {
+    const cfg = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('최상위가 { } 가 아니에요');
+    return lastGoodConfig = cfg;
+  } catch (e) {
+    quarantineBrokenConfig(e);
+    return lastGoodConfig = defaultConfig();
+  }
+}
+// 임시 파일에 다 쓴 뒤 바꿔치기한다: 쓰는 도중에 꺼져도 config.json 이 반쯤 쓰인 채로 남지 않는다.
 function saveConfig(cfg) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+  const text = JSON.stringify(cfg, null, 2);
+  const tmp = `${CONFIG_PATH}.tmp`;
+  fs.writeFileSync(tmp, text, 'utf8');
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, CONFIG_PATH); break; }
+    catch (e) {
+      // Windows: 런처가 같은 순간에 파일을 읽고 있으면 잠깐 바꿀 수 없다 -> 조금 뒤 다시
+      if (i < 5 && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES')) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        continue;
+      }
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw e;
+    }
+  }
+  lastGoodConfig = cfg;
 }
 
 // ---------- models ----------
@@ -607,7 +665,7 @@ ipcMain.handle('file:saveText', async (_e, filename, text) => {
     return { ok: false, error: String(e && e.message || e) };
   }
 });
-ipcMain.on('app:relaunch', () => { app.relaunch(); app.exit(0); });
+ipcMain.on('app:relaunch', () => { app.releaseSingleInstanceLock(); app.relaunch(); app.exit(0); });   // 잠금을 먼저 풀어야 새로 켜진 쪽이 '이미 실행 중' 으로 꺼지지 않는다
 ipcMain.handle('models:list', () => listModels().map((m) => m.name));
 ipcMain.handle('models:resolve', (_e, name) => resolveModel(name));
 ipcMain.handle('profile:get', (_e, name) => {
@@ -743,8 +801,18 @@ ipcMain.on('menu:show', () => {
 });
 
 // ---------- lifecycle ----------
+// 한 번에 하나만 실행한다: 두 번 켜면 창/마이크가 둘이 되고 단축키가 충돌한다. 이미 켜져 있으면 그 창을 보여 주고 새로 켠 쪽은 끈다.
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) app.quit();
+app.on('second-instance', () => {
+  if (!win || win.isDestroyed()) return;
+  if (!win.isVisible()) win.showInactive();
+  refreshTray();
+});
 app.whenReady().then(() => {
+  if (!gotSingleLock) return;
   try { fs.writeFileSync(LOG_PATH, '', 'utf8'); } catch { /* ignore */ }
+  showConfigNotice();
   // 마이크(오디오)만 허용하고 카메라 등은 막는다
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb, details) => {
     const types = (details && details.mediaTypes) || [];

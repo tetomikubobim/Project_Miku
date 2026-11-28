@@ -653,29 +653,30 @@ class Engine:
         try:
             if db is not None and db is not self.db:
                 return False
+            db = db or self.db   # 정리하는 동안 모델이 바뀌어도(전환이 기다리다 시간 초과) 시작할 때의 기록에만 쓴다
             ms = mem.settings(self.cfg)
             if ms["summary"]:
                 try:
-                    self._summarize(sid, ms)
+                    self._summarize(db, sid, ms)
                 except Exception as e:  # noqa: BLE001
                     print(f"[memory] 대화 요약 실패: {e!r}")
             if ms["extract_every"] > 0:
                 try:
-                    self._extract(sid, ms)
+                    self._extract(db, sid, ms)
                 except Exception as e:  # noqa: BLE001
                     print(f"[memory] 기억 추출 실패: {e!r}")
             if ms["consolidate"]:
                 try:
-                    self._consolidate(ms)
+                    self._consolidate(db, ms)
                 except Exception as e:  # noqa: BLE001
                     print(f"[memory] 기억 합치기 실패: {e!r}")
             return True
         finally:
             self._maint_lock.release()
 
-    def _summarize(self, sid, ms):
-        old_summary, upto = self.db.get_summary(sid)
-        msgs = self.db.messages_after(sid, upto)
+    def _summarize(self, db, sid, ms):
+        old_summary, upto = db.get_summary(sid)
+        msgs = db.messages_after(sid, upto)
         keep = ms["keep_turns"] * 2
         if len(msgs) <= keep + ms["summary_batch"]:
             return False
@@ -689,43 +690,43 @@ class Engine:
         summary = self._ask(mem.summary_prompt(old_summary, clipped, who, char), 800)
         if not summary:
             return False
-        self.db.set_summary(sid, summary, msgs[cut - 1]["id"])
+        db.set_summary(sid, summary, msgs[cut - 1]["id"])
         return True
 
-    def _extract(self, sid, ms):
+    def _extract(self, db, sid, ms):
         key = f"memcur:{sid}"
-        cursor = int(self.db.kv_get(key, 0) or 0)
-        msgs = self.db.messages_after(sid, cursor)
+        cursor = int(db.kv_get(key, 0) or 0)
+        msgs = db.messages_after(sid, cursor)
         if sum(1 for m in msgs if m["role"] == "user" and m["kind"] == "chat") < ms["extract_every"]:
             return False
         msgs = msgs[-40:]
         who, char = self._names()
         clipped = [{"role": m["role"], "content": str(m["content"])[:400]} for m in msgs]
-        ops = mem.parse_ops(self._ask(mem.extraction_prompt(self.db.list_memories(), clipped, who, char, self.db.list_anniversaries()), 900))
-        mem.apply_ops(self.db, ops, ms["max_items"])
-        self.db.kv_set(key, msgs[-1]["id"])   # 성공했을 때만 앞으로 옮긴다 (실패하면 다음에 다시)
+        ops = mem.parse_ops(self._ask(mem.extraction_prompt(db.list_memories(), clipped, who, char, db.list_anniversaries()), 900))
+        mem.apply_ops(db, ops, ms["max_items"])
+        db.kv_set(key, msgs[-1]["id"])   # 성공했을 때만 앞으로 옮긴다 (실패하면 다음에 다시)
         return True
 
-    def _consolidate(self, ms):
+    def _consolidate(self, db, ms):
         """기억이 max_items 를 넘으면 LLM 이 비슷한 것을 합치고 불필요한 것만 지운다 (오래된 순으로 그냥 지우지 않는다).
         실패하거나 충분히 못 줄여도 기억은 그대로 두고, 일정 시간(CONSOLIDATE_COOLDOWN) 뒤에 다시 시도한다."""
-        mems = self.db.list_memories()
+        mems = db.list_memories()
         if len(mems) <= ms["max_items"]:
-            self.db.kv_set("memcons_at", 0)   # 정상 상태로 돌아왔으니 다음에 넘치면 바로 정리할 수 있다
+            db.kv_set("memcons_at", 0)   # 정상 상태로 돌아왔으니 다음에 넘치면 바로 정리할 수 있다
             return False
         now = self.now_fn().timestamp()
-        last = float(self.db.kv_get("memcons_at", 0) or 0)
+        last = float(db.kv_get("memcons_at", 0) or 0)
         if last and now - last < mem.CONSOLIDATE_COOLDOWN:
             return False
-        self.db.kv_set("memcons_at", now)   # 성공/실패와 상관없이 기록: 실패해도 매 대화마다 LLM 을 부르지 않는다
+        db.kv_set("memcons_at", now)   # 성공/실패와 상관없이 기록: 실패해도 매 대화마다 LLM 을 부르지 않는다
         target = max(1, int(ms["max_items"] * 0.8))   # 목표보다 조금 더 줄여 두면 정리를 또 하지 않아도 된다
         who, _ = self._names()
         plan = mem.parse_consolidation(self._ask(mem.consolidation_prompt(mems, target, who), 2000))
-        reduced, deleted = mem.apply_consolidation(self.db, plan)
-        left = len(self.db.list_memories())
+        reduced, deleted = mem.apply_consolidation(db, plan)
+        left = len(db.list_memories())
         print(f"[memory] 기억 정리: {len(mems)}개 -> {left}개 (합침 {reduced}, 삭제 {deleted})")
         if left <= ms["max_items"]:
-            self.db.kv_set("memcons_at", 0)
+            db.kv_set("memcons_at", 0)
         return reduced + deleted > 0
 
     # ----- 기억 관리 (설정 창의 '기억' 탭) -----

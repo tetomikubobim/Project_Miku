@@ -231,7 +231,7 @@ def server_python_candidates(configured, server_dir):
         return [(configured, "'런처' 탭에서 지정한 파이썬")]
     out = []
     for rel in ("venv/Scripts/python.exe", ".venv/Scripts/python.exe", "venv/bin/python", ".venv/bin/python"):
-        p = os.path.join(server_dir, rel)
+        p = os.path.normpath(os.path.join(server_dir, rel))   # Windows 에서 / 와 \ 가 섞이지 않게
         if os.path.isfile(p):
             out.append((p, "서버 폴더의 venv"))
     for p in _pythons_on_path():

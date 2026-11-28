@@ -199,9 +199,7 @@ def apply_consolidation(db, plan):
         ids = sorted({i for i in g["ids"] if i in have and i not in used})
         if len(ids) < 2:
             continue
-        db.update_memory(ids[0], g["text"])   # 가장 오래된 번호에 합쳐 둔다 (순서 유지)
-        for i in ids[1:]:
-            db.delete_memory(i)
+        db.merge_memories(ids[0], g["text"], ids[1:])   # 가장 오래된 번호에 합쳐 둔다 (순서 유지)
         used.update(ids)
         reduced += len(ids) - 1
     allowed = int(len(have) * MAX_DELETE_RATIO)
