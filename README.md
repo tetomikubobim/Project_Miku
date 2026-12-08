@@ -18,7 +18,8 @@
 <img src="docs/images/hero.gif" width="720" alt="Project Miku 미리보기">
 -->
 
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/tetomikubobim) [다운로드](../../releases) · [빠른 시작](#-빠른-시작) · [기능](#-주요-기능) · [문서](#-문서)
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/tetomikubobim)
+[다운로드](../../releases) · [빠른 시작](#-빠른-시작) · [기능](#-주요-기능) · [문서](#-문서)
 
 </div>
 
